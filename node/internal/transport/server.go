@@ -1,8 +1,11 @@
 package transport
 
 import (
-	"mifado/internal/node"
+	"context"
+	"errors"
 	"net/http"
+
+	"mifado/internal/node"
 
 	"github.com/gin-gonic/gin"
 )
@@ -47,6 +50,35 @@ func (s *Server) registerRoutes() {
 
 	s.router.GET("/status", func(c *gin.Context) {
 		c.JSON(http.StatusOK, s.node.HandleStatus())
+	})
+
+	s.router.POST("/entries", func(c *gin.Context) {
+		var request node.AddEntryRequest
+		if err := c.ShouldBindJSON(&request); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+
+		result, err := s.node.Propose(c.Request.Context(), request.Command)
+		if err != nil {
+			switch {
+			case errors.Is(err, node.ErrNotLeader):
+				c.JSON(http.StatusConflict, gin.H{"error": "not_leader"})
+			case errors.Is(err, context.DeadlineExceeded):
+				c.JSON(http.StatusGatewayTimeout, gin.H{"error": "commit_wait_timeout"})
+			case errors.Is(err, context.Canceled):
+				c.JSON(499, gin.H{"error": "request_canceled"})
+			default:
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+			}
+			return
+		}
+
+		c.JSON(http.StatusOK, result)
+	})
+
+	s.router.GET("/log", func(c *gin.Context) {
+		c.JSON(http.StatusOK, s.node.GetLog())
 	})
 }
 

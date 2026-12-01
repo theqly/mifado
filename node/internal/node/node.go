@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"math/rand"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -29,6 +33,10 @@ const (
 	rpcTimeout         = 500 * time.Millisecond
 )
 
+var (
+	ErrNotLeader = errors.New("node is not the leader")
+)
+
 type Node struct {
 	mu sync.Mutex
 
@@ -37,32 +45,61 @@ type Node struct {
 
 	currentTerm int
 	votedFor    int
+	log         []LogEntry
+
 	role        Role
+	leaderID    int
+	commitIndex int
+	lastApplied int
+
+	nextIndex  map[int]int
+	matchIndex map[int]int
 
 	electionTimer   time.Time
 	electionTimeout time.Duration
 
-	client *http.Client
-	ctx    context.Context
-	cancel context.CancelFunc
+	client   *http.Client
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopCh   chan struct{}
+	stopOnce sync.Once
 
-	stopCh chan struct{}
+	replicateCh   map[int]chan struct{}
+	commitChanged chan struct{}
+
+	statePath  string
+	storageErr error
 }
 
-func NewNode(id int, peers map[int]string) *Node {
+func NewNode(id int, peers map[int]string) (*Node, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
-	return &Node{
-		id:          id,
-		peers:       peers,
-		currentTerm: 0,
-		votedFor:    noVote,
-		role:        Follower,
-		client:      &http.Client{Timeout: rpcTimeout},
-		ctx:         ctx,
-		cancel:      cancel,
-		stopCh:      make(chan struct{}),
+	statePath := os.Getenv("RAFT_STATE_PATH")
+	if statePath == "" {
+		statePath = fmt.Sprintf("raft-state-node-%d.json", id)
 	}
+
+	n := &Node{
+		id:            id,
+		peers:         peers,
+		currentTerm:   0,
+		votedFor:      noVote,
+		log:           make([]LogEntry, 0),
+		role:          Follower,
+		client:        &http.Client{Timeout: rpcTimeout},
+		ctx:           ctx,
+		cancel:        cancel,
+		stopCh:        make(chan struct{}),
+		commitChanged: make(chan struct{}),
+		statePath:     statePath,
+	}
+
+	if err := n.loadPersistentState(); err != nil {
+		cancel()
+		return nil, err
+	}
+
+	return n, nil
 }
 
 func (n *Node) Start() {
@@ -74,8 +111,10 @@ func (n *Node) Start() {
 }
 
 func (n *Node) Stop() {
-	close(n.stopCh)
-	n.cancel()
+	n.stopOnce.Do(func() {
+		close(n.stopCh)
+		n.cancel()
+	})
 }
 
 func (n *Node) resetElectionTimerLocked() {
@@ -95,7 +134,8 @@ func (n *Node) runElectionTimer() {
 			return
 		case <-ticker.C:
 			n.mu.Lock()
-			if n.role != Leader && n.electionTimeout > 0 && time.Since(n.electionTimer) >= n.electionTimeout {
+			if n.storageErr == nil && n.role != Leader && n.electionTimeout > 0 &&
+				time.Since(n.electionTimer) >= n.electionTimeout {
 				n.startElectionLocked()
 			}
 			n.mu.Unlock()
@@ -106,15 +146,22 @@ func (n *Node) runElectionTimer() {
 func (n *Node) startElectionLocked() {
 	n.currentTerm++
 	n.role = Candidate
+	n.leaderID = 0
 	n.votedFor = n.id
 	n.resetElectionTimerLocked()
 
+	if err := n.saveStateLocked(); err != nil {
+		log.Printf("[node %d] cannot persist election state: %v", n.id, err)
+		return
+	}
+
 	term := n.currentTerm
-	candidateId := n.id
+	lastLogIndex := len(n.log)
+	lastLogTerm := n.lastLogTermLocked()
 	votes := 1
 	majority := len(n.peers)/2 + 1
 
-	fmt.Printf("[node %d] starting election for term %d\n", n.id, term)
+	log.Printf("[node %d] starting election for term %d", n.id, term)
 
 	if votes >= majority {
 		n.becomeLeaderLocked(term)
@@ -128,13 +175,13 @@ func (n *Node) startElectionLocked() {
 
 		go func(id int, url string) {
 			args := RequestVoteArgs{
-				Term:        term,
-				CandidateId: candidateId,
+				Term:         term,
+				CandidateId:  n.id,
+				LastLogIndex: lastLogIndex,
+				LastLogTerm:  lastLogTerm,
 			}
 			var res RequestVoteRes
-
-			err := n.sendRPC(url+"/raft/request_vote", args, &res)
-			if err != nil {
+			if err := n.sendRPC(url+"/raft/request_vote", args, &res); err != nil {
 				return
 			}
 
@@ -142,11 +189,13 @@ func (n *Node) startElectionLocked() {
 			defer n.mu.Unlock()
 
 			if res.Term > n.currentTerm {
-				n.observeHigherTermLocked(res.Term)
+				if err := n.observeHigherTermLocked(res.Term); err != nil {
+					log.Printf("[node %d] cannot persist higher term: %v", n.id, err)
+				}
 				return
 			}
 
-			if n.role != Candidate || n.currentTerm != term || res.Term != term {
+			if n.role != Candidate || n.currentTerm != term || res.Term != term || n.storageErr != nil {
 				return
 			}
 
@@ -161,64 +210,210 @@ func (n *Node) startElectionLocked() {
 }
 
 func (n *Node) becomeLeaderLocked(term int) {
-	n.role = Leader
-	fmt.Printf("[node %d] elected leader for term %d\n", n.id, term)
+	if n.role != Candidate || n.currentTerm != term {
+		return
+	}
 
+	n.role = Leader
+	n.leaderID = n.id
+	log.Printf("[node %d] elected leader for term %d", n.id, term)
 	n.startHeartbeats(term)
 }
 
 func (n *Node) startHeartbeats(term int) {
+	lastLogIndex := len(n.log)
+	n.nextIndex = make(map[int]int, len(n.peers))
+	n.matchIndex = make(map[int]int, len(n.peers))
+	n.replicateCh = make(map[int]chan struct{}, len(n.peers))
+
 	for peerId, peerURL := range n.peers {
 		if peerId == n.id {
 			continue
 		}
-		go n.runHeartbeatPeer(peerURL, term)
+
+		n.nextIndex[peerId] = lastLogIndex + 1
+		n.matchIndex[peerId] = 0
+		wake := make(chan struct{}, 1)
+		n.replicateCh[peerId] = wake
+		go n.runHeartbeatPeer(peerId, peerURL, term, wake)
 	}
+
+	n.matchIndex[n.id] = lastLogIndex
 }
 
-func (n *Node) runHeartbeatPeer(url string, term int) {
+func (n *Node) runHeartbeatPeer(peerId int, url string, term int, wake <-chan struct{}) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
+	n.replicatePeer(peerId, url, term)
+
 	for {
 		n.mu.Lock()
-		leaderId := n.id
+		stillLeader := n.storageErr == nil && n.role == Leader && n.currentTerm == term
 		n.mu.Unlock()
-
-		args := AppendEntriesArgs{
-			Term:     term,
-			LeaderId: leaderId,
-		}
-		var res AppendEntriesRes
-		err := n.sendRPC(url+"/raft/append_entries", args, &res)
-		if err == nil {
-			n.mu.Lock()
-			if res.Term > n.currentTerm {
-				n.observeHigherTermLocked(res.Term)
-			}
-			stillLeader := n.role == Leader && n.currentTerm == term
-			n.mu.Unlock()
-
-			if !stillLeader {
-				return
-			}
+		if !stillLeader {
+			return
 		}
 
 		select {
 		case <-n.stopCh:
 			return
+		case <-wake:
+			n.replicatePeer(peerId, url, term)
 		case <-ticker.C:
+			n.replicatePeer(peerId, url, term)
 		}
 	}
 }
 
-func (n *Node) observeHigherTermLocked(term int) {
-	if term <= n.currentTerm {
-		return
+func (n *Node) replicatePeer(peerId int, url string, term int) {
+	for {
+		n.mu.Lock()
+		if n.storageErr != nil || n.role != Leader || n.currentTerm != term {
+			n.mu.Unlock()
+			return
+		}
+
+		next := n.nextIndex[peerId]
+		if next < 1 || next > len(n.log)+1 {
+			next = len(n.log) + 1
+			n.nextIndex[peerId] = next
+		}
+		prevLogIndex := next - 1
+		prevLogTerm, ok := n.logTermLocked(prevLogIndex)
+		if !ok {
+			n.mu.Unlock()
+			return
+		}
+
+		entries := copyLogEntries(n.log[next-1:])
+		args := AppendEntriesArgs{
+			Term:         n.currentTerm,
+			LeaderId:     n.id,
+			PrevLogIndex: prevLogIndex,
+			PrevLogTerm:  prevLogTerm,
+			Entries:      entries,
+			LeaderCommit: n.commitIndex,
+		}
+		n.mu.Unlock()
+
+		var res AppendEntriesRes
+		if err := n.sendRPC(url+"/raft/append_entries", args, &res); err != nil {
+			return
+		}
+
+		n.mu.Lock()
+		if res.Term > n.currentTerm {
+			if err := n.observeHigherTermLocked(res.Term); err != nil {
+				log.Printf("[node %d] cannot persist higher term: %v", n.id, err)
+			}
+			n.mu.Unlock()
+			return
+		}
+		if n.storageErr != nil || n.role != Leader || n.currentTerm != term || res.Term != term {
+			n.mu.Unlock()
+			return
+		}
+
+		if !res.Success {
+			if n.nextIndex[peerId] > 1 {
+				n.nextIndex[peerId]--
+				n.mu.Unlock()
+				continue
+			}
+			n.mu.Unlock()
+			return
+		}
+
+		acknowledgedIndex := args.PrevLogIndex + len(args.Entries)
+		if acknowledgedIndex > n.matchIndex[peerId] {
+			n.matchIndex[peerId] = acknowledgedIndex
+		}
+		if n.nextIndex[peerId] < acknowledgedIndex+1 {
+			n.nextIndex[peerId] = acknowledgedIndex + 1
+		}
+
+		n.advanceCommitIndexLocked()
+		moreEntries := n.nextIndex[peerId] <= len(n.log)
+		n.mu.Unlock()
+
+		if !moreEntries {
+			return
+		}
 	}
+}
+
+func (n *Node) lastLogTermLocked() int {
+	if len(n.log) == 0 {
+		return 0
+	}
+	return n.log[len(n.log)-1].Term
+}
+
+func (n *Node) logTermLocked(index int) (int, bool) {
+	if index == 0 {
+		return 0, true
+	}
+	if index < 0 || index > len(n.log) {
+		return 0, false
+	}
+	return n.log[index-1].Term, true
+}
+
+func (n *Node) advanceCommitIndexLocked() {
+	majority := len(n.peers)/2 + 1
+	for index := len(n.log); index > n.commitIndex; index-- {
+		if n.log[index-1].Term != n.currentTerm {
+			continue
+		}
+
+		replicated := 0
+		for peerID := range n.peers {
+			if peerID == n.id {
+				if len(n.log) >= index {
+					replicated++
+				}
+			} else if n.matchIndex[peerID] >= index {
+				replicated++
+			}
+		}
+
+		if replicated >= majority {
+			n.commitIndex = index
+			n.notifyCommitChangedLocked()
+			n.notifyReplicationLocked()
+			return
+		}
+	}
+}
+
+func (n *Node) notifyReplicationLocked() {
+	for _, wake := range n.replicateCh {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (n *Node) notifyCommitChangedLocked() {
+	if n.commitChanged != nil {
+		close(n.commitChanged)
+	}
+	n.commitChanged = make(chan struct{})
+}
+
+func (n *Node) observeHigherTermLocked(term int) error {
+	if term <= n.currentTerm {
+		return nil
+	}
+
 	n.currentTerm = term
 	n.votedFor = noVote
 	n.role = Follower
+	n.leaderID = 0
+	n.notifyCommitChangedLocked()
+	return n.saveStateLocked()
 }
 
 func (n *Node) sendRPC(url string, body interface{}, result interface{}) error {
@@ -227,12 +422,7 @@ func (n *Node) sendRPC(url string, body interface{}, result interface{}) error {
 		return fmt.Errorf("marshal rpc request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(
-		n.ctx,
-		http.MethodPost,
-		url,
-		bytes.NewReader(data),
-	)
+	req, err := http.NewRequestWithContext(n.ctx, http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("create rpc request for %s: %w", url, err)
 	}
@@ -243,14 +433,127 @@ func (n *Node) sendRPC(url string, body interface{}, result interface{}) error {
 		return fmt.Errorf("send rpc to %s: %w", url, err)
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("rpc %s returned http status %s", url, resp.Status)
 	}
-
 	if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
 		return fmt.Errorf("decode rpc response from %s: %w", url, err)
 	}
 
 	return nil
+}
+
+func (n *Node) saveStateLocked() error {
+	if n.storageErr != nil {
+		return n.storageErr
+	}
+
+	state := PersistentState{
+		CurrentTerm: n.currentTerm,
+		VotedFor:    n.votedFor,
+		Log:         copyLogEntries(n.log),
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		return n.failStorageLocked(err)
+	}
+
+	dir := filepath.Dir(n.statePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return n.failStorageLocked(err)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".raft-state-*")
+	if err != nil {
+		return n.failStorageLocked(err)
+	}
+	tmpName := tmp.Name()
+	keepTemp := false
+	defer func() {
+		if !keepTemp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return n.failStorageLocked(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return n.failStorageLocked(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return n.failStorageLocked(err)
+	}
+	if err := os.Rename(tmpName, n.statePath); err != nil {
+		return n.failStorageLocked(err)
+	}
+	keepTemp = true
+
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return n.failStorageLocked(err)
+	}
+	if err := dirFile.Sync(); err != nil {
+		_ = dirFile.Close()
+		return n.failStorageLocked(err)
+	}
+	if err := dirFile.Close(); err != nil {
+		return n.failStorageLocked(err)
+	}
+
+	return nil
+}
+
+func (n *Node) failStorageLocked(err error) error {
+	if n.storageErr == nil {
+		n.storageErr = fmt.Errorf("persistent storage failure: %w", err)
+		n.role = Follower
+		n.notifyCommitChangedLocked()
+		log.Printf("[node %d] %v", n.id, n.storageErr)
+	}
+	return n.storageErr
+}
+
+func (n *Node) loadPersistentState() error {
+	if err := os.MkdirAll(filepath.Dir(n.statePath), 0o700); err != nil {
+		return fmt.Errorf("create state directory: %w", err)
+	}
+
+	data, err := os.ReadFile(n.statePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read persistent state: %w", err)
+	}
+
+	var state PersistentState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return fmt.Errorf("decode persistent state: %w", err)
+	}
+
+	n.currentTerm = state.CurrentTerm
+	n.votedFor = state.VotedFor
+	n.log = copyLogEntries(state.Log)
+	if n.log == nil {
+		n.log = make([]LogEntry, 0)
+	}
+	return nil
+}
+
+func copyLogEntries(entries []LogEntry) []LogEntry {
+	if len(entries) == 0 {
+		return []LogEntry{}
+	}
+
+	copied := make([]LogEntry, len(entries))
+	for i, entry := range entries {
+		copied[i] = entry
+		if entry.Command != nil {
+			copied[i].Command = append([]byte(nil), entry.Command...)
+		}
+	}
+	return copied
 }

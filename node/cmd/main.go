@@ -19,7 +19,7 @@ func main() {
 	}
 
 	if nodeId == -1 {
-		log.Fatalf("node if isn't set")
+		log.Fatalf("node id isn't set")
 	}
 
 	iniPath := "cluster_ini.txt"
@@ -28,10 +28,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
-
 	log.Printf("starting Node %d with address %s", cfg.NodeId, cfg.BindAddr)
 
-	n := node.NewNode(cfg.NodeId, cfg.Peers)
+	n, err := node.NewNode(cfg.NodeId, cfg.Peers)
+	if err != nil {
+		log.Fatalf("node initialization error: %v", err)
+	}
 
 	server := transport.NewServer(n)
 	if err := server.Start(cfg.BindAddr); err != nil {
