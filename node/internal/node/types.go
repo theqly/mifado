@@ -29,8 +29,9 @@ type AppendEntriesArgs struct {
 }
 
 type AppendEntriesRes struct {
-	Term    int  `json:"termOut"`
-	Success bool `json:"success"`
+	Term          int  `json:"termOut"`
+	Success       bool `json:"success"`
+	ConflictIndex int  `json:"conflictIndex,omitempty"`
 }
 
 type AddEntryRequest struct {

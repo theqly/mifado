@@ -31,6 +31,8 @@ const (
 	electionCheckEvery = 100 * time.Millisecond
 	heartbeatInterval  = 500 * time.Millisecond
 	rpcTimeout         = 500 * time.Millisecond
+
+	maxEntriesPerAppend = 10
 )
 
 var (
@@ -286,7 +288,14 @@ func (n *Node) replicatePeer(peerId int, url string, term int) {
 			return
 		}
 
-		entries := copyLogEntries(n.log[next-1:])
+		start := next - 1
+		end := start + maxEntriesPerAppend
+
+		if end > len(n.log) {
+			end = len(n.log)
+		}
+
+		entries := copyLogEntries(n.log[start:end])
 		args := AppendEntriesArgs{
 			Term:         n.currentTerm,
 			LeaderId:     n.id,
@@ -316,11 +325,8 @@ func (n *Node) replicatePeer(peerId int, url string, term int) {
 		}
 
 		if !res.Success {
-			if n.nextIndex[peerId] > 1 {
-				n.nextIndex[peerId]--
-				n.mu.Unlock()
-				continue
-			}
+			n.nextIndex[peerId] = res.ConflictIndex
+			n.matchIndex[peerId] = 0
 			n.mu.Unlock()
 			return
 		}

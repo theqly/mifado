@@ -78,7 +78,23 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRes {
 	n.leaderID = args.LeaderId
 
 	prevTerm, ok := n.logTermLocked(args.PrevLogIndex)
-	if !ok || prevTerm != args.PrevLogTerm {
+	if !ok {
+		if args.PrevLogIndex > len(n.log) {
+			res.ConflictIndex = len(n.log) + 1
+		}
+
+		res.Term = n.currentTerm
+		return res
+	}
+
+	if prevTerm != args.PrevLogTerm {
+		conflictIndex := args.PrevLogIndex
+
+		for conflictIndex > 1 && n.log[conflictIndex-2].Term == prevTerm {
+			conflictIndex--
+		}
+
+		res.ConflictIndex = conflictIndex
 		res.Term = n.currentTerm
 		return res
 	}
@@ -165,8 +181,8 @@ func (n *Node) Propose(ctx context.Context, command json.RawMessage) (AddEntryRe
 		n.mu.Unlock()
 		return AddEntryResponse{}, err
 	}
-	n.advanceCommitIndexLocked()
-	n.notifyReplicationLocked()
+	//n.advanceCommitIndexLocked()
+	//n.notifyReplicationLocked()
 	n.mu.Unlock()
 
 	for {
