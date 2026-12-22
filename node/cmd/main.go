@@ -35,8 +35,8 @@ func main() {
 		log.Fatalf("node initialization error: %v", err)
 	}
 
-	server := transport.NewServer(n)
-	if err := server.Start(cfg.BindAddr); err != nil {
+	server := transport.NewServer(n, cfg.ClientURLs)
+	if err := server.Start(cfg.BindAddr, cfg.ClientBindAddr); err != nil {
 		log.Fatalf("server error: %v", err)
 	}
 

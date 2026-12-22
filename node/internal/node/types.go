@@ -3,6 +3,7 @@ package node
 import "encoding/json"
 
 type LogEntry struct {
+	Op      string          `json:"op,omitempty"`
 	Term    int             `json:"term"`
 	Command json.RawMessage `json:"command"`
 }
@@ -45,6 +46,7 @@ type AddEntryResponse struct {
 }
 
 type LogEntryView struct {
+	Op        string          `json:"op,omitempty"`
 	Index     int             `json:"index"`
 	Term      int             `json:"term"`
 	Command   json.RawMessage `json:"command"`

@@ -3,6 +3,8 @@ package transport
 import (
 	"context"
 	"errors"
+	"log"
+	"net"
 	"net/http"
 
 	"mifado/internal/node"
@@ -11,18 +13,21 @@ import (
 )
 
 type Server struct {
-	node   *node.Node
-	router *gin.Engine
+	node       *node.Node
+	router     *gin.Engine
+	clientURLs map[int]string
 }
 
-func NewServer(node *node.Node) *Server {
+func NewServer(node *node.Node, clientURLs map[int]string) *Server {
 	r := gin.New()
 	r.Use(gin.Recovery())
 	s := &Server{
-		node:   node,
-		router: r,
+		node:       node,
+		router:     r,
+		clientURLs: clientURLs,
 	}
 	s.registerRoutes()
+	s.registerQuery(r)
 	return s
 }
 
@@ -82,7 +87,31 @@ func (s *Server) registerRoutes() {
 	})
 }
 
-func (s *Server) Start(addr string) error {
-	go s.router.Run(addr)
+func (s *Server) clientRouter() *gin.Engine {
+	r := gin.New()
+	r.Use(gin.Recovery())
+	s.registerQuery(r)
+	return r
+}
+
+func (s *Server) Start(addr, clientAddr string) error {
+	if clientAddr != "" {
+		if err := listen(clientAddr, s.clientRouter()); err != nil {
+			return err
+		}
+	}
+	return listen(addr, s.router)
+}
+
+func listen(addr string, router *gin.Engine) error {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if err := router.RunListener(listener); err != nil {
+			log.Fatalf("HTTP server on %s: %v", addr, err)
+		}
+	}()
 	return nil
 }

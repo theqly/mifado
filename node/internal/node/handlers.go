@@ -115,6 +115,7 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRes {
 			}
 
 			n.log = n.log[:index-1]
+			n.notifyCommitChangedLocked()
 			n.log = append(n.log, copyLogEntries(args.Entries[i:])...)
 			logChanged = true
 			break
@@ -150,14 +151,19 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRes {
 }
 
 func (n *Node) Propose(ctx context.Context, command json.RawMessage) (AddEntryResponse, error) {
-	if err := ctx.Err(); err != nil {
-		return AddEntryResponse{}, err
-	}
 	if len(command) == 0 || !json.Valid(command) {
 		return AddEntryResponse{}, errors.New("command must contain valid JSON")
 	}
+	entry := LogEntry{Command: append(json.RawMessage(nil), command...)}
+	return n.propose(ctx, entry)
+}
 
+func (n *Node) propose(ctx context.Context, entry LogEntry) (AddEntryResponse, error) {
 	n.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		n.mu.Unlock()
+		return AddEntryResponse{}, err
+	}
 	if n.storageErr != nil {
 		err := n.storageErr
 		n.mu.Unlock()
@@ -168,11 +174,7 @@ func (n *Node) Propose(ctx context.Context, command json.RawMessage) (AddEntryRe
 		return AddEntryResponse{}, ErrNotLeader
 	}
 
-	term := n.currentTerm
-	entry := LogEntry{
-		Term:    term,
-		Command: append(json.RawMessage(nil), command...),
-	}
+	entry.Term = n.currentTerm
 	n.log = append(n.log, entry)
 	index := len(n.log)
 	n.matchIndex[n.id] = index
@@ -181,33 +183,52 @@ func (n *Node) Propose(ctx context.Context, command json.RawMessage) (AddEntryRe
 		n.mu.Unlock()
 		return AddEntryResponse{}, err
 	}
-	//n.advanceCommitIndexLocked()
-	//n.notifyReplicationLocked()
+	n.advanceCommitIndexLocked()
+	n.notifyReplicationLocked()
 	n.mu.Unlock()
 
-	for {
-		n.mu.Lock()
-		if n.commitIndex >= index {
-			n.mu.Unlock()
-			return AddEntryResponse{Index: index, Term: term, Committed: true}, nil
-		}
-		if n.storageErr != nil {
-			err := n.storageErr
-			n.mu.Unlock()
-			return AddEntryResponse{}, err
-		}
-		if n.role != Leader || n.currentTerm != term {
-			n.mu.Unlock()
-			return AddEntryResponse{}, ErrNotLeader
-		}
-		changed := n.commitChanged
-		n.mu.Unlock()
+	if err := n.waitForEntry(ctx, index, entry.Term, entry.Op == opPut); err != nil {
+		return AddEntryResponse{}, err
+	}
+	return AddEntryResponse{Index: index, Term: entry.Term, Committed: true}, nil
+}
 
-		select {
-		case <-ctx.Done():
-			return AddEntryResponse{}, ctx.Err()
-		case <-changed:
+// /entries waits for commit. A PUT must also reach the local state machine.
+func (n *Node) waitForEntry(ctx context.Context, index, term int, waitApply bool) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for {
+		if n.storageErr != nil {
+			return n.storageErr
 		}
+		// Log Matching (§5.3) identifies a command by (index, term).
+		if current, ok := n.logTermLocked(index); !ok || current != term {
+			return ErrEntryLost
+		}
+		if n.lastApplied >= index || (!waitApply && n.commitIndex >= index) {
+			return nil
+		}
+		if !waitApply && (n.role != Leader || n.currentTerm != term) {
+			return ErrNotLeader
+		}
+		if err := n.waitForChangeLocked(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+// Capture the channel under the same lock as the caller's condition check.
+func (n *Node) waitForChangeLocked(ctx context.Context) error {
+	changed := n.commitChanged
+	n.mu.Unlock()
+	defer n.mu.Lock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.stopCh:
+		return context.Canceled
+	case <-changed:
+		return nil
 	}
 }
 
@@ -220,6 +241,7 @@ func (n *Node) GetLog() LogSnapshot {
 		command := append(json.RawMessage(nil), entry.Command...)
 		index := i + 1
 		entries[i] = LogEntryView{
+			Op:        entry.Op,
 			Index:     index,
 			Term:      entry.Term,
 			Command:   command,
@@ -253,6 +275,7 @@ func (n *Node) HandleStatus() map[string]interface{} {
 		"leader_id":      n.leaderID,
 		"last_log_index": len(n.log),
 		"commit_index":   n.commitIndex,
+		"last_applied":   n.lastApplied,
 		"storage_error":  n.storageErr != nil,
 	}
 }

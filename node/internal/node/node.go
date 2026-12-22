@@ -37,6 +37,7 @@ const (
 
 var (
 	ErrNotLeader = errors.New("node is not the leader")
+	ErrEntryLost = errors.New("log entry was replaced or removed")
 )
 
 type Node struct {
@@ -49,10 +50,14 @@ type Node struct {
 	votedFor    int
 	log         []LogEntry
 
-	role        Role
-	leaderID    int
-	commitIndex int
-	lastApplied int
+	role             Role
+	leaderID         int
+	commitIndex      int
+	lastApplied      int
+	leaderStartIndex int
+
+	kvMu sync.RWMutex
+	kv   map[string]json.RawMessage
 
 	nextIndex  map[int]int
 	matchIndex map[int]int
@@ -84,6 +89,7 @@ func NewNode(id int, peers map[int]string) (*Node, error) {
 	n := &Node{
 		id:            id,
 		peers:         peers,
+		kv:            make(map[string]json.RawMessage),
 		currentTerm:   0,
 		votedFor:      noVote,
 		log:           make([]LogEntry, 0),
@@ -109,6 +115,7 @@ func (n *Node) Start() {
 	n.resetElectionTimerLocked()
 	n.mu.Unlock()
 
+	go n.runApplier()
 	n.runElectionTimer()
 }
 
@@ -216,14 +223,22 @@ func (n *Node) becomeLeaderLocked(term int) {
 		return
 	}
 
+	next := len(n.log) + 1
+	if n.commitIndex < len(n.log) {
+		n.log = append(n.log, LogEntry{Term: term, Op: "noop", Command: json.RawMessage("null")})
+		if err := n.saveStateLocked(); err != nil {
+			return
+		}
+	}
+	n.leaderStartIndex = len(n.log)
 	n.role = Leader
 	n.leaderID = n.id
 	log.Printf("[node %d] elected leader for term %d", n.id, term)
-	n.startHeartbeats(term)
+	n.startHeartbeats(term, next)
+	n.advanceCommitIndexLocked()
 }
 
-func (n *Node) startHeartbeats(term int) {
-	lastLogIndex := len(n.log)
+func (n *Node) startHeartbeats(term, next int) {
 	n.nextIndex = make(map[int]int, len(n.peers))
 	n.matchIndex = make(map[int]int, len(n.peers))
 	n.replicateCh = make(map[int]chan struct{}, len(n.peers))
@@ -233,14 +248,14 @@ func (n *Node) startHeartbeats(term int) {
 			continue
 		}
 
-		n.nextIndex[peerId] = lastLogIndex + 1
+		n.nextIndex[peerId] = next
 		n.matchIndex[peerId] = 0
 		wake := make(chan struct{}, 1)
 		n.replicateCh[peerId] = wake
 		go n.runHeartbeatPeer(peerId, peerURL, term, wake)
 	}
 
-	n.matchIndex[n.id] = lastLogIndex
+	n.matchIndex[n.id] = len(n.log)
 }
 
 func (n *Node) runHeartbeatPeer(peerId int, url string, term int, wake <-chan struct{}) {
