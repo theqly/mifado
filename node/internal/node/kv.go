@@ -30,12 +30,25 @@ func (n *Node) Leader() (id int, isLeader bool) {
 func (n *Node) LeaderForRead(ctx context.Context) (id int, ready bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for n.role == Leader && n.lastApplied < n.leaderStartIndex {
-		if err := n.waitForChangeLocked(ctx); err != nil {
+	// When elections overlap a GET, allow one election window for discovery.
+	// The existing request deadline still bounds the wait for application.
+	discovery, cancel := context.WithTimeout(ctx, maxElectionTimeout)
+	defer cancel()
+	for n.storageErr == nil {
+		wait := discovery
+		if n.role == Leader {
+			if n.lastApplied >= n.leaderStartIndex {
+				return n.id, true
+			}
+			wait = ctx
+		} else if n.leaderID != 0 {
+			return n.leaderID, false
+		}
+		if err := n.waitForChangeLocked(wait); err != nil {
 			return 0, false
 		}
 	}
-	return n.leaderID, n.role == Leader
+	return 0, false
 }
 
 func (n *Node) Get(key string) (json.RawMessage, bool) {

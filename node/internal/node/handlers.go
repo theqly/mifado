@@ -11,44 +11,33 @@ func (n *Node) HandleRequestVote(args RequestVoteArgs) RequestVoteRes {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	res := RequestVoteRes{
-		Term:        n.currentTerm,
-		VoteGranted: false,
+	if n.storageErr != nil || args.Term < n.currentTerm {
+		return RequestVoteRes{Term: n.currentTerm}
 	}
-	if n.storageErr != nil {
-		return res
-	}
-
-	if args.Term > n.currentTerm {
-		if err := n.observeHigherTermLocked(args.Term); err != nil {
-			res.Term = n.currentTerm
-			return res
-		}
-	}
-	if args.Term < n.currentTerm {
-		res.Term = n.currentTerm
-		return res
+	newTerm := args.Term > n.currentTerm
+	if newTerm {
+		n.stepDownLocked(args.Term)
 	}
 
-	lastLogIndex := len(n.log)
-	lastLogTerm := n.lastLogTermLocked()
-	candidateUpToDate := args.LastLogTerm > lastLogTerm ||
-		(args.LastLogTerm == lastLogTerm && args.LastLogIndex >= lastLogIndex)
-
-	if candidateUpToDate && (n.votedFor == noVote || n.votedFor == args.CandidateId) {
+	lastTerm := n.lastLogTermLocked()
+	upToDate := args.LastLogTerm > lastTerm ||
+		(args.LastLogTerm == lastTerm && args.LastLogIndex >= len(n.log))
+	grant := upToDate && (n.votedFor == noVote || n.votedFor == args.CandidateId)
+	newVote := grant && n.votedFor == noVote
+	if newVote {
 		n.votedFor = args.CandidateId
-		n.resetElectionTimerLocked()
+	}
+	// Even a rejected vote may advance currentTerm. A duplicate vote needs no I/O.
+	if newTerm || newVote {
 		if err := n.saveStateLocked(); err != nil {
-			res.Term = n.currentTerm
-			return res
+			return RequestVoteRes{Term: n.currentTerm}
 		}
-
-		res.VoteGranted = true
+	}
+	if grant {
+		n.resetElectionTimerLocked()
 		log.Printf("[node %d] voted for %d in term %d", n.id, args.CandidateId, n.currentTerm)
 	}
-
-	res.Term = n.currentTerm
-	return res
+	return RequestVoteRes{Term: n.currentTerm, VoteGranted: grant}
 }
 
 func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRes {
@@ -75,7 +64,10 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRes {
 
 	n.role = Follower
 	n.resetElectionTimerLocked()
-	n.leaderID = args.LeaderId
+	if n.leaderID != args.LeaderId {
+		n.leaderID = args.LeaderId
+		n.notifyCommitChangedLocked()
+	}
 
 	prevTerm, ok := n.logTermLocked(args.PrevLogIndex)
 	if !ok {
@@ -158,39 +150,95 @@ func (n *Node) Propose(ctx context.Context, command json.RawMessage) (AddEntryRe
 	return n.propose(ctx, entry)
 }
 
+// The writer owns the proposal until it closes done. Each caller waits for
+// its own log position, even when several entries share a durable write.
+type proposal struct {
+	ctx   context.Context
+	entry LogEntry
+	done  chan struct{}
+	index int
+	err   error
+}
+
 func (n *Node) propose(ctx context.Context, entry LogEntry) (AddEntryResponse, error) {
+	p := &proposal{ctx: ctx, entry: entry, done: make(chan struct{})}
+	select {
+	case n.proposals <- p:
+	case <-ctx.Done():
+		return AddEntryResponse{}, ctx.Err()
+	case <-n.stopCh:
+		return AddEntryResponse{}, context.Canceled
+	}
+	select {
+	case <-p.done:
+	case <-ctx.Done():
+		return AddEntryResponse{}, ctx.Err()
+	case <-n.stopCh:
+		return AddEntryResponse{}, context.Canceled
+	}
+	if p.err != nil {
+		return AddEntryResponse{}, p.err
+	}
+	if err := n.waitForEntry(ctx, p.index, p.entry.Term, p.entry.Op == opPut); err != nil {
+		return AddEntryResponse{}, err
+	}
+	return AddEntryResponse{Index: p.index, Term: p.entry.Term, Committed: true}, nil
+}
+
+func (n *Node) runProposals() {
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case first := <-n.proposals:
+			// Only this goroutine consumes proposals. Drain what is already
+			// queued without delaying isolated requests to fill a batch.
+			batch := []*proposal{first}
+			for count := min(len(n.proposals), maxEntriesPerAppend-1); count > 0; count-- {
+				batch = append(batch, <-n.proposals)
+			}
+			n.appendBatch(batch)
+			for _, p := range batch {
+				close(p.done)
+			}
+		}
+	}
+}
+
+func (n *Node) appendBatch(batch []*proposal) {
 	n.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		n.mu.Unlock()
-		return AddEntryResponse{}, err
+	defer n.mu.Unlock()
+	before := len(n.log)
+	for _, p := range batch {
+		switch {
+		case p.ctx.Err() != nil:
+			p.err = p.ctx.Err()
+		case n.ctx.Err() != nil:
+			p.err = context.Canceled
+		case n.storageErr != nil:
+			p.err = n.storageErr
+		case n.role != Leader:
+			p.err = ErrNotLeader
+		default:
+			p.entry.Term = n.currentTerm
+			n.log = append(n.log, p.entry)
+			p.index = len(n.log)
+		}
 	}
-	if n.storageErr != nil {
-		err := n.storageErr
-		n.mu.Unlock()
-		return AddEntryResponse{}, err
+	if len(n.log) == before {
+		return
 	}
-	if n.role != Leader {
-		n.mu.Unlock()
-		return AddEntryResponse{}, ErrNotLeader
-	}
-
-	entry.Term = n.currentTerm
-	n.log = append(n.log, entry)
-	index := len(n.log)
-	n.matchIndex[n.id] = index
-
 	if err := n.saveStateLocked(); err != nil {
-		n.mu.Unlock()
-		return AddEntryResponse{}, err
+		for _, p := range batch {
+			if p.index != 0 {
+				p.err = err
+			}
+		}
+		return
 	}
+	n.matchIndex[n.id] = len(n.log)
 	n.advanceCommitIndexLocked()
 	n.notifyReplicationLocked()
-	n.mu.Unlock()
-
-	if err := n.waitForEntry(ctx, index, entry.Term, entry.Op == opPut); err != nil {
-		return AddEntryResponse{}, err
-	}
-	return AddEntryResponse{Index: index, Term: entry.Term, Committed: true}, nil
 }
 
 // /entries waits for commit. A PUT must also reach the local state machine.

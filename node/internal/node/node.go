@@ -26,11 +26,11 @@ const (
 const (
 	noVote = -1
 
-	minElectionTimeout = 4500 * time.Millisecond
-	maxElectionTimeout = 6000 * time.Millisecond
-	electionCheckEvery = 100 * time.Millisecond
-	heartbeatInterval  = 500 * time.Millisecond
-	rpcTimeout         = 500 * time.Millisecond
+	minElectionTimeout = 600 * time.Millisecond
+	maxElectionTimeout = 750 * time.Millisecond
+	electionCheckEvery = 10 * time.Millisecond
+	heartbeatInterval  = 50 * time.Millisecond
+	rpcTimeout         = 50 * time.Millisecond
 
 	maxEntriesPerAppend = 10
 )
@@ -71,6 +71,7 @@ type Node struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
+	proposals     chan *proposal
 	replicateCh   map[int]chan struct{}
 	commitChanged chan struct{}
 
@@ -98,6 +99,7 @@ func NewNode(id int, peers map[int]string) (*Node, error) {
 		ctx:           ctx,
 		cancel:        cancel,
 		stopCh:        make(chan struct{}),
+		proposals:     make(chan *proposal, maxEntriesPerAppend),
 		commitChanged: make(chan struct{}),
 		statePath:     statePath,
 	}
@@ -115,6 +117,9 @@ func (n *Node) Start() {
 	n.resetElectionTimerLocked()
 	n.mu.Unlock()
 
+	log.Printf("[node %d] election=%s..%s heartbeat=%s rpc=%s", n.id,
+		minElectionTimeout, maxElectionTimeout, heartbeatInterval, rpcTimeout)
+	go n.runProposals()
 	go n.runApplier()
 	n.runElectionTimer()
 }
@@ -157,13 +162,13 @@ func (n *Node) startElectionLocked() {
 	n.role = Candidate
 	n.leaderID = 0
 	n.votedFor = n.id
-	n.resetElectionTimerLocked()
 
 	if err := n.saveStateLocked(); err != nil {
 		log.Printf("[node %d] cannot persist election state: %v", n.id, err)
 		return
 	}
 
+	n.resetElectionTimerLocked()
 	term := n.currentTerm
 	lastLogIndex := len(n.log)
 	lastLogTerm := n.lastLogTermLocked()
@@ -191,6 +196,9 @@ func (n *Node) startElectionLocked() {
 			}
 			var res RequestVoteRes
 			if err := n.sendRPC(url+"/raft/request_vote", args, &res); err != nil {
+				if n.ctx.Err() == nil {
+					log.Printf("[node %d] RequestVote peer=%d term=%d: %v", n.id, id, term, err)
+				}
 				return
 			}
 
@@ -233,6 +241,7 @@ func (n *Node) becomeLeaderLocked(term int) {
 	n.leaderStartIndex = len(n.log)
 	n.role = Leader
 	n.leaderID = n.id
+	n.notifyCommitChangedLocked()
 	log.Printf("[node %d] elected leader for term %d", n.id, term)
 	n.startHeartbeats(term, next)
 	n.advanceCommitIndexLocked()
@@ -323,6 +332,9 @@ func (n *Node) replicatePeer(peerId int, url string, term int) {
 
 		var res AppendEntriesRes
 		if err := n.sendRPC(url+"/raft/append_entries", args, &res); err != nil {
+			if n.ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				log.Printf("[node %d] AppendEntries peer=%d term=%d timed out (%s)", n.id, peerId, term, rpcTimeout)
+			}
 			return
 		}
 
@@ -417,6 +429,7 @@ func (n *Node) notifyReplicationLocked() {
 	}
 }
 
+// Wake waiters on log, application or leadership changes. They recheck under n.mu.
 func (n *Node) notifyCommitChangedLocked() {
 	if n.commitChanged != nil {
 		close(n.commitChanged)
@@ -429,12 +442,17 @@ func (n *Node) observeHigherTermLocked(term int) error {
 		return nil
 	}
 
+	n.stepDownLocked(term)
+	return n.saveStateLocked()
+}
+
+// The caller persists the higher term and any vote together before unlocking.
+func (n *Node) stepDownLocked(term int) {
 	n.currentTerm = term
 	n.votedFor = noVote
 	n.role = Follower
 	n.leaderID = 0
 	n.notifyCommitChangedLocked()
-	return n.saveStateLocked()
 }
 
 func (n *Node) sendRPC(url string, body interface{}, result interface{}) error {
@@ -465,6 +483,12 @@ func (n *Node) sendRPC(url string, body interface{}, result interface{}) error {
 }
 
 func (n *Node) saveStateLocked() error {
+	started := time.Now()
+	defer func() {
+		if elapsed := time.Since(started); elapsed >= rpcTimeout/2 {
+			log.Printf("[node %d] slow storage term=%d entries=%d elapsed=%s", n.id, n.currentTerm, len(n.log), elapsed)
+		}
+	}()
 	if n.storageErr != nil {
 		return n.storageErr
 	}
