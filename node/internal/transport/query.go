@@ -15,11 +15,6 @@ import (
 
 const applyTimeout = 5 * time.Second
 
-func (s *Server) registerQuery(r *gin.Engine) {
-	r.GET("/query", s.getQuery)
-	r.POST("/query", s.postQuery)
-}
-
 func validationError(c *gin.Context, loc []string, kind, message string) {
 	c.JSON(http.StatusUnprocessableEntity, gin.H{"detail": []gin.H{
 		{"loc": loc, "type": kind, "msg": message},

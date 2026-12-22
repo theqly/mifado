@@ -1,6 +1,5 @@
 x-node-env: &node-env
   RAFT_STATE_PATH: /data/raft-state.json
-  CLIENT_BIND_ADDR: ":8081"
   CLIENT_URL_1: "http://${CLIENT_HOST:-127.0.0.1}:8001"
   CLIENT_URL_2: "http://${CLIENT_HOST:-127.0.0.1}:8002"
   CLIENT_URL_3: "http://${CLIENT_HOST:-127.0.0.1}:8003"
@@ -14,8 +13,7 @@ services:
       <<: *node-env
       NODE_ID: "1"
     ports:
-      - "${CLIENT_BIND_IP:-127.0.0.1}:8001:8081"
-      - "127.0.0.1:18001:8080"
+      - "${CLIENT_BIND_IP:-127.0.0.1}:8001:8080"
     volumes:
       - node1-data:/data
     networks:
@@ -29,8 +27,7 @@ services:
       <<: *node-env
       NODE_ID: "2"
     ports:
-      - "${CLIENT_BIND_IP:-127.0.0.1}:8002:8081"
-      - "127.0.0.1:18002:8080"
+      - "${CLIENT_BIND_IP:-127.0.0.1}:8002:8080"
     volumes:
       - node2-data:/data
     networks:
@@ -44,8 +41,7 @@ services:
       <<: *node-env
       NODE_ID: "3"
     ports:
-      - "${CLIENT_BIND_IP:-127.0.0.1}:8003:8081"
-      - "127.0.0.1:18003:8080"
+      - "${CLIENT_BIND_IP:-127.0.0.1}:8003:8080"
     volumes:
       - node3-data:/data
     networks:

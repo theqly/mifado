@@ -3,8 +3,6 @@ package transport
 import (
 	"context"
 	"errors"
-	"log"
-	"net"
 	"net/http"
 
 	"mifado/internal/node"
@@ -27,11 +25,13 @@ func NewServer(node *node.Node, clientURLs map[int]string) *Server {
 		clientURLs: clientURLs,
 	}
 	s.registerRoutes()
-	s.registerQuery(r)
 	return s
 }
 
 func (s *Server) registerRoutes() {
+	s.router.GET("/query", s.getQuery)
+	s.router.POST("/query", s.postQuery)
+
 	raftGroup := s.router.Group("/raft")
 	{
 		raftGroup.POST("/request_vote", func(c *gin.Context) {
@@ -87,31 +87,6 @@ func (s *Server) registerRoutes() {
 	})
 }
 
-func (s *Server) clientRouter() *gin.Engine {
-	r := gin.New()
-	r.Use(gin.Recovery())
-	s.registerQuery(r)
-	return r
-}
-
-func (s *Server) Start(addr, clientAddr string) error {
-	if clientAddr != "" {
-		if err := listen(clientAddr, s.clientRouter()); err != nil {
-			return err
-		}
-	}
-	return listen(addr, s.router)
-}
-
-func listen(addr string, router *gin.Engine) error {
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	go func() {
-		if err := router.RunListener(listener); err != nil {
-			log.Fatalf("HTTP server on %s: %v", addr, err)
-		}
-	}()
-	return nil
+func (s *Server) Start(addr string) error {
+	return s.router.Run(addr)
 }

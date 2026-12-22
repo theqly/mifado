@@ -36,9 +36,8 @@ func main() {
 	}
 
 	server := transport.NewServer(n, cfg.ClientURLs)
-	if err := server.Start(cfg.BindAddr, cfg.ClientBindAddr); err != nil {
+	go n.Start()
+	if err := server.Start(cfg.BindAddr); err != nil {
 		log.Fatalf("server error: %v", err)
 	}
-
-	n.Start()
 }

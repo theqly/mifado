@@ -19,5 +19,5 @@ COPY --chown=app:app cluster_ini.txt /app/cluster_ini.txt
 
 ENV RAFT_STATE_PATH=/data/raft-state.json
 USER app
-EXPOSE 8080 8081
+EXPOSE 8080
 ENTRYPOINT ["/app/node"]

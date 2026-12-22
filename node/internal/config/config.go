@@ -11,11 +11,10 @@ import (
 )
 
 type Config struct {
-	NodeId         int
-	BindAddr       string
-	Peers          map[int]string
-	ClientURLs     map[int]string
-	ClientBindAddr string
+	NodeId     int
+	BindAddr   string
+	Peers      map[int]string
+	ClientURLs map[int]string
 }
 
 func LoadConfig(nodeId int, iniPath string) (*Config, error) {
@@ -71,26 +70,30 @@ func LoadConfig(nodeId int, iniPath string) (*Config, error) {
 		bindAddr = net.JoinHostPort(parsedURL.Hostname(), port)
 	}
 
-	clientAddr := os.Getenv("CLIENT_BIND_ADDR")
-	clientURLs := peers
-	if clientAddr != "" {
-		clientURLs = make(map[int]string)
-		for id := range peers {
-			name := fmt.Sprintf("CLIENT_URL_%d", id)
-			u, err := url.Parse(os.Getenv(name))
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
-				u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-				return nil, fmt.Errorf("%s must be an absolute HTTP(S) base URL", name)
-			}
-			clientURLs[id] = u.Scheme + "://" + u.Host
+	clientURLs := make(map[int]string)
+	for id := range peers {
+		name := fmt.Sprintf("CLIENT_URL_%d", id)
+		raw := os.Getenv(name)
+		if raw == "" {
+			continue
 		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+			u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("%s must be an absolute HTTP(S) base URL", name)
+		}
+		clientURLs[id] = u.Scheme + "://" + u.Host
+	}
+	if len(clientURLs) == 0 {
+		clientURLs = peers
+	} else if len(clientURLs) != len(peers) {
+		return nil, fmt.Errorf("set CLIENT_URL_<id> for every node or none")
 	}
 
 	return &Config{
-		ClientURLs:     clientURLs,
-		ClientBindAddr: clientAddr,
-		NodeId:         nodeId,
-		BindAddr:       bindAddr,
-		Peers:          peers,
+		ClientURLs: clientURLs,
+		NodeId:     nodeId,
+		BindAddr:   bindAddr,
+		Peers:      peers,
 	}, nil
 }
